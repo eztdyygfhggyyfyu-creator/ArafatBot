@@ -198,12 +198,23 @@ def fetch_history() -> Optional[List[Dict[str, Any]]]:
 
 def tg_api(method: str, files=None, data=None, json_body=None) -> Dict[str, Any]:
     api = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
-    if files:
-        r = requests.post(api, data=data or {}, files=files, timeout=HTTP_TIMEOUT)
-    else:
-        r = requests.post(api, json=json_body if json_body is not None else data, timeout=HTTP_TIMEOUT)
-    r.raise_for_status()
-    return r.json()
+    try:
+        if files:
+            r = requests.post(api, data=data or {}, files=files, timeout=HTTP_TIMEOUT)
+        else:
+            r = requests.post(api, json=json_body if json_body is not None else data, timeout=HTTP_TIMEOUT)
+    except Exception as e:
+        print(f"[TG] HTTP error {method}: {e}")
+        raise
+    try:
+        j = r.json()
+    except Exception:
+        print(f"[TG] non-JSON {method} status={r.status_code} body={r.text[:200]}")
+        r.raise_for_status()
+        raise
+    if not j.get("ok"):
+        print(f"[TG] API reject {method}: {j}")
+    return j
 
 
 def tg_send_text(text: str, chat_id: Optional[str] = None) -> Dict[str, Any]:
@@ -231,7 +242,7 @@ def tg_get_updates(offset: int) -> List[Dict[str, Any]]:
     try:
         j = tg_api(
             "getUpdates",
-            json_body={"offset": offset, "timeout": 0, "allowed_updates": ["message"]},
+            json_body={"offset": offset, "timeout": 0, "allowed_updates": ["message", "channel_post"]},
         )
         if j.get("ok"):
             return j.get("result") or []
@@ -383,42 +394,55 @@ def send_page(en: Dict[str, Any]) -> None:
 # =============================================================================
 
 def handle_commands() -> None:
+    """Process /start and /stop from private chat, group, or channel."""
     global ap_on, tg_offset
     updates = tg_get_updates(tg_offset)
     for u in updates:
         tg_offset = max(tg_offset, int(u.get("update_id", 0)) + 1)
-        msg = u.get("message") or {}
-        text = (msg.get("text") or "").strip()
+        # message OR channel_post (channels use channel_post)
+        msg = u.get("message") or u.get("channel_post") or {}
+        text = (msg.get("text") or msg.get("caption") or "").strip()
         if not text:
             continue
         chat = msg.get("chat") or {}
         chat_id = str(chat.get("id", ""))
-        # accept commands from private chat or the configured channel/group
         cmd = text.split()[0].split("@")[0].lower()
+        print(f"[CMD] got {cmd!r} from chat={chat_id}")
 
         if cmd == "/start":
             with state_lock:
                 ap_on = True
             print("[CMD] /start → AUTO POST ON")
-            try:
-                tg_send_text(
-                    f"▶ AUTO POST STARTED\n{BRAND_NAME}\nWinGo 1M signals will post each new period.",
-                    chat_id=chat_id or TELEGRAM_CHAT_ID,
-                )
-            except Exception as e:
-                print(f"[CMD] reply error: {e}")
+            # reply to sender chat; also confirm on main channel
+            notice = (
+                f"▶ AUTO POST STARTED\n{BRAND_NAME}\n"
+                f"WinGo 1M — each new period will post signal + history image."
+            )
+            for cid in {chat_id, str(TELEGRAM_CHAT_ID)}:
+                if not cid:
+                    continue
+                try:
+                    tg_send_text(notice, chat_id=cid)
+                except Exception as e:
+                    print(f"[CMD] /start reply fail chat={cid}: {e}")
+            # force next sync to treat period as fresh if needed
+            # (does not post until a NEW period arrives — same as HTML)
 
         elif cmd == "/stop":
             with state_lock:
                 ap_on = False
             print("[CMD] /stop → AUTO POST OFF")
-            try:
-                tg_send_text(
-                    f"■ AUTO POST STOPPED\n{BRAND_NAME}\nPosting paused. Send /start to resume.",
-                    chat_id=chat_id or TELEGRAM_CHAT_ID,
-                )
-            except Exception as e:
-                print(f"[CMD] reply error: {e}")
+            notice = (
+                f"■ AUTO POST STOPPED\n{BRAND_NAME}\n"
+                f"Posting paused. Send /start to resume."
+            )
+            for cid in {chat_id, str(TELEGRAM_CHAT_ID)}:
+                if not cid:
+                    continue
+                try:
+                    tg_send_text(notice, chat_id=cid)
+                except Exception as e:
+                    print(f"[CMD] /stop reply fail chat={cid}: {e}")
 
 
 # =============================================================================
@@ -549,23 +573,35 @@ def main() -> None:
             time.sleep(3600)
         return
 
-    # drop pending updates so old /start does not fire
     global tg_offset
+    # Remove webhook if any (getUpdates fails while webhook is set)
+    try:
+        j = tg_api("deleteWebhook", json_body={"drop_pending_updates": True})
+        print(f"[TG] deleteWebhook → {j}")
+    except Exception as e:
+        print(f"[TG] deleteWebhook warning: {e}")
+
+    # skip backlog commands from before this process started
     try:
         ups = tg_get_updates(-1)
         if ups:
             tg_offset = max(int(u.get("update_id", 0)) for u in ups) + 1
-    except Exception:
-        pass
+            print(f"[TG] skipped backlog, offset={tg_offset}")
+        else:
+            print("[TG] no backlog updates")
+    except Exception as e:
+        print(f"[TG] backlog skip warning: {e}")
 
     try:
         tg_send_text(
             f"🤖 BOT ONLINE — {BRAND_NAME}\n"
-            f"Commands:\n/start — start auto post\n/stop — stop auto post"
+            f"Auto-post is OFF by default.\n"
+            f"Send /start to begin posting.\n"
+            f"Send /stop to pause."
         )
-        print("[TG] online message sent")
+        print("[TG] online message sent to channel", TELEGRAM_CHAT_ID)
     except Exception as e:
-        print(f"[TG] startup warning: {e}")
+        print(f"[TG] startup warning (check token, chat id, bot is admin in channel): {e}")
 
     while True:
         try:
