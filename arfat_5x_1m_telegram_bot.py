@@ -5,7 +5,7 @@ ARAFAT 5X OWNER — WinGo 1M signal + Telegram auto-post
 Logic ported from ARAFAT_5X_OWNER_1M_POST.html
 
 Install:
-  pip install requests pillow
+  pip install requests pillow flask
 
 Run:
   python arfat_5x_1m_telegram_bot.py
@@ -22,6 +22,9 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from flask import Flask, jsonify
+import threading
+import os
 
 # =============================================================================
 # CONFIG — edit these only
@@ -496,14 +499,50 @@ def sync_once() -> None:
     auto_post_new(next_p, sig, pair, result["tag"])
 
 
+# =============================================================================
+# Flask health server (Render / uptime probes)
+# =============================================================================
+
+app = Flask(__name__)
+
+
+@app.route("/")
+@app.route("/health")
+@app.route("/healthz")
+def health():
+    """Render health check — always 200 while process is alive."""
+    return jsonify({
+        "status": "ok",
+        "service": "ARAFAT 5X 1M Telegram Bot",
+        "brand": BRAND_NAME,
+    }), 200
+
+
+def run_flask():
+    port = int(os.environ.get("PORT", "10000"))
+    # 0.0.0.0 required on Render
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
+
+
 def main() -> None:
     print("=" * 50)
     print(BRAND_NAME)
-    print("WinGo 1M → Telegram auto-post")
+    print("WinGo 1M → Telegram auto-post + Flask health")
     print("=" * 50)
-    if TELEGRAM_BOT_TOKEN.startswith("YOUR_") or TELEGRAM_CHAT_ID.startswith("YOUR_"):
+
+    # Start Flask on a background thread (keeps Render healthy)
+    flask_thread = threading.Thread(target=run_flask, name="flask-health", daemon=True)
+    flask_thread.start()
+    print(f"[FLASK] health server on 0.0.0.0:{os.environ.get('PORT', '10000')}")
+
+    if TELEGRAM_BOT_TOKEN.startswith("YOUR_") or str(TELEGRAM_CHAT_ID).startswith("YOUR_"):
         print("ERROR: Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID at top of script.")
+        # Keep Flask alive even if token missing
+        while True:
+            time.sleep(3600)
         return
+
     try:
         tg_send_text(f"✅ BOT ONLINE — {BRAND_NAME}\nWinGo 1M auto-post started.")
         print("[TG] startup message sent")
