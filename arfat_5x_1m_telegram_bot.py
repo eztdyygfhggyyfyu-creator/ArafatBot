@@ -27,8 +27,8 @@ import requests
 # CONFIG — edit these only
 # =============================================================================
 
-TELEGRAM_BOT_TOKEN = "YOUR_BOT_TOKEN_HERE"
-TELEGRAM_CHAT_ID = "YOUR_CHANNEL_OR_CHAT_ID_HERE"
+TELEGRAM_BOT_TOKEN = "9224776341:AAElJCtXlu8wR7lNZE0yCRPC6-fL4aLlJzU"
+TELEGRAM_CHAT_ID = "-1003976859499"
 
 # WinGo 1 Minute history API
 WINGO_1M_API = (
