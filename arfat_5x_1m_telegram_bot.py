@@ -2,7 +2,10 @@
 # -*- coding: utf-8 -*-
 """
 ARAFAT 5X OWNER — WinGo 1M signal + Telegram auto-post
-Logic ported from ARAFAT_5X_OWNER_1M_POST.html
+Logic from ARAFAT_5X_OWNER_1M_POST.html
+
+/start  → auto-post ON  (signal + history image each new 1M period)
+/stop   → auto-post OFF
 
 Install:
   pip install requests pillow flask
@@ -14,53 +17,49 @@ Run:
 from __future__ import annotations
 
 import io
-import json
+import os
 import random
+import threading
 import time
-from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import requests
 from flask import Flask, jsonify
-import threading
-import os
 
 # =============================================================================
-# CONFIG — edit these only
+# CONFIG
 # =============================================================================
 
 TELEGRAM_BOT_TOKEN = "9224776341:AAElJCtXlu8wR7lNZE0yCRPC6-fL4aLlJzU"
 TELEGRAM_CHAT_ID = "-1003976859499"
 
-# WinGo 1 Minute history API
 WINGO_1M_API = (
     "https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json"
 )
 
-# How often to poll (seconds). 1M game → ~15–20s is fine
-POLL_INTERVAL_SEC = 15
-
-# Brand text on posts
+POLL_INTERVAL_SEC = 12
 BRAND_NAME = "𝗔𝗥𝗔𝗙𝗔𝗧➤𝟱𝗫™ 𝗢𝗪𝗡𝗘𝗥"
 GAME_LABEL = "WINGO 1M  ·  PREDICTION HISTORY"
-
-# Max history rows kept / drawn on image
 MAX_LOG_ROWS = 10
-
-# Request timeout
 HTTP_TIMEOUT = 12
 
 # =============================================================================
-# Engine state
+# Runtime state (same idea as HTML apOn)
 # =============================================================================
 
+ap_on = False
 last_sigs: List[str] = []
-mode = "MAIN"  # MAIN | LAST
+mode = "MAIN"
 loss_run = 0
-last_period: str = ""
-plog: List[Dict[str, Any]] = []  # posted / pending signals
+last_period = ""
+plog: List[Dict[str, Any]] = []
+tg_offset = 0
+state_lock = threading.Lock()
 
+# =============================================================================
+# Signal engine (HTML analyse / pickPair / status)
+# =============================================================================
 
 def side_of(n: int) -> str:
     return "BIG" if n >= 5 else "SMALL"
@@ -71,15 +70,7 @@ def opp(s: str) -> str:
 
 
 def analyse(nums: List[int]) -> Dict[str, str]:
-    """
-    Port of HTML analyse():
-      1. TREND LOCK   : 3+ same side in a row → follow that side
-      2. TREND RESUME : 4+ run cut by one opposite → resume old trend
-      3. ZIGZAG       : 3+ alternations → opposite of last
-      4. else         : EWMA + 10-round balance; avoid 3 identical signals in a row
-    """
     global last_sigs
-
     h = [side_of(n) for n in nums]
     n = len(h)
     if n < 4:
@@ -132,12 +123,10 @@ def analyse(nums: List[int]) -> Dict[str, str]:
         sig = opp(sig)
     if st >= 3 and sig != h[0]:
         sig = h[0]
-
     return {"sig": sig, "tag": "AI ANALYSIS"}
 
 
 def pick_pair(sig: str, nums: List[int]) -> List[int]:
-    """Two numbers from the OPPOSITE side, weighted by recent frequency."""
     pool = [0, 1, 2, 3, 4] if sig == "BIG" else [5, 6, 7, 8, 9]
     w = {n: random.random() * 0.001 for n in pool}
     wt = 1.0
@@ -145,10 +134,9 @@ def pick_pair(sig: str, nums: List[int]) -> List[int]:
         if nums[i] in w:
             w[nums[i]] += wt
         wt *= 0.9
-    ranked = sorted(pool, key=lambda n: w[n], reverse=True)
-    a, b = ranked[0], ranked[1] if len(ranked) > 1 else ranked[0]
-    if a == b and len(ranked) > 1:
-        b = ranked[1]
+    ranked = sorted(pool, key=lambda x: w[x], reverse=True)
+    a = ranked[0]
+    b = ranked[1] if len(ranked) > 1 else ranked[0]
     return [a, b]
 
 
@@ -178,26 +166,26 @@ def after_size(win: bool) -> None:
 
 
 # =============================================================================
-# API fetch
+# WinGo API
 # =============================================================================
 
 def fetch_history() -> Optional[List[Dict[str, Any]]]:
     url = f"{WINGO_1M_API}?ts={int(time.time() * 1000)}"
-    proxies = [
+    candidates = [
         url,
         "https://corsproxy.io/?url=" + requests.utils.quote(url, safe=""),
         "https://api.allorigins.win/raw?url=" + requests.utils.quote(url, safe=""),
     ]
-    for u in proxies:
+    for u in candidates:
         try:
             r = requests.get(u, timeout=HTTP_TIMEOUT, headers={"User-Agent": "Mozilla/5.0"})
             if not r.ok:
                 continue
             data = r.json()
-            lst = (data.get("data") or {}).get("list") if isinstance(data, dict) else None
-            if not lst and isinstance(data, dict):
-                lst = data.get("list")
-            if lst and len(lst):
+            lst = None
+            if isinstance(data, dict):
+                lst = (data.get("data") or {}).get("list") or data.get("list")
+            if lst:
                 return lst
         except Exception:
             continue
@@ -205,35 +193,33 @@ def fetch_history() -> Optional[List[Dict[str, Any]]]:
 
 
 # =============================================================================
-# Telegram
+# Telegram API
 # =============================================================================
 
 def tg_api(method: str, files=None, data=None, json_body=None) -> Dict[str, Any]:
-    if not TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN.startswith("YOUR_"):
-        raise RuntimeError("Set TELEGRAM_BOT_TOKEN in config")
     api = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
     if files:
         r = requests.post(api, data=data or {}, files=files, timeout=HTTP_TIMEOUT)
     else:
-        r = requests.post(api, json=json_body or data, timeout=HTTP_TIMEOUT)
+        r = requests.post(api, json=json_body if json_body is not None else data, timeout=HTTP_TIMEOUT)
     r.raise_for_status()
     return r.json()
 
 
-def tg_send_text(text: str) -> Dict[str, Any]:
+def tg_send_text(text: str, chat_id: Optional[str] = None) -> Dict[str, Any]:
     j = tg_api(
         "sendMessage",
-        json_body={"chat_id": TELEGRAM_CHAT_ID, "text": text},
+        json_body={"chat_id": chat_id or TELEGRAM_CHAT_ID, "text": text},
     )
     if not j.get("ok"):
         raise RuntimeError(j.get("description") or "sendMessage failed")
     return j
 
 
-def tg_send_photo(png_bytes: bytes, caption: str) -> Dict[str, Any]:
+def tg_send_photo(png_bytes: bytes, caption: str, chat_id: Optional[str] = None) -> Dict[str, Any]:
     j = tg_api(
         "sendPhoto",
-        data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption[:1024]},
+        data={"chat_id": chat_id or TELEGRAM_CHAT_ID, "caption": caption[:1024]},
         files={"photo": ("signal.png", png_bytes, "image/png")},
     )
     if not j.get("ok"):
@@ -241,70 +227,63 @@ def tg_send_photo(png_bytes: bytes, caption: str) -> Dict[str, Any]:
     return j
 
 
+def tg_get_updates(offset: int) -> List[Dict[str, Any]]:
+    try:
+        j = tg_api(
+            "getUpdates",
+            json_body={"offset": offset, "timeout": 0, "allowed_updates": ["message"]},
+        )
+        if j.get("ok"):
+            return j.get("result") or []
+    except Exception as e:
+        print(f"[TG] getUpdates error: {e}")
+    return []
+
+
 # =============================================================================
-# History image (Pillow) — same layout idea as HTML drawPage
+# History image (same layout as HTML drawPage)
 # =============================================================================
 
 def draw_page_png(rows: List[Dict[str, Any]]) -> bytes:
-    try:
-        from PIL import Image, ImageDraw, ImageFont
-    except ImportError:
-        raise RuntimeError("Install pillow: pip install pillow")
+    from PIL import Image, ImageDraw, ImageFont
 
     rows = rows[:MAX_LOG_ROWS]
-    W = 720
-    RH = 50
-    HY = 292
-    R0 = 306
+    W, RH, HY, R0 = 720, 50, 292, 306
     H = R0 + max(len(rows), 1) * RH + 150
-
     img = Image.new("RGB", (W, H), (234, 255, 242))
     d = ImageDraw.Draw(img)
 
-    def font(size: int, bold: bool = True):
-        # system fallbacks
-        candidates = [
+    def font(size: int):
+        for path in (
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
             "C:/Windows/Fonts/arialbd.ttf",
             "C:/Windows/Fonts/arial.ttf",
-        ]
-        for path in candidates:
+        ):
             try:
                 return ImageFont.truetype(path, size)
             except Exception:
                 continue
         return ImageFont.load_default()
 
-    f_title = font(28)
-    f_sub = font(14)
-    f_big = font(54)
-    f_head = font(13)
-    f_row = font(16)
-    f_small = font(12)
+    f_title, f_sub, f_big = font(28), font(14), font(54)
+    f_head, f_row, f_small = font(13), font(16), font(12)
 
-    # card
-    d.rounded_rectangle([22, 22, W - 22, H - 22], radius=34, fill=(255, 255, 255), outline=(0, 200, 83), width=3)
-
+    d.rounded_rectangle(
+        [22, 22, W - 22, H - 22], radius=34,
+        fill=(255, 255, 255), outline=(0, 200, 83), width=3,
+    )
     d.text((W / 2, 70), BRAND_NAME, fill=(0, 121, 58), font=f_title, anchor="mm")
     d.text((W / 2, 108), GAME_LABEL, fill=(92, 138, 114), font=f_sub, anchor="mm")
 
     cur = rows[0] if rows else None
     if cur:
-        d.text(
-            (W / 2, 145),
-            f"NEXT PERIOD  {cur.get('p', '')}",
-            fill=(92, 138, 114),
-            font=f_sub,
-            anchor="mm",
-        )
+        d.text((W / 2, 145), f"NEXT PERIOD  {cur.get('p', '')}", fill=(92, 138, 114), font=f_sub, anchor="mm")
         sc = (0, 178, 72) if cur.get("sig") == "BIG" else (229, 57, 53)
         d.text((W / 2 - 40, 210), str(cur.get("sig", "")), fill=sc, font=f_big, anchor="mm")
-        nums = cur.get("nums") or []
-        for i, n in enumerate(nums[:2]):
-            cx = W / 2 + 130 + i * 70
-            cy = 204
+        for i, n in enumerate((cur.get("nums") or [])[:2]):
+            cx, cy = W / 2 + 130 + i * 70, 204
             if n in (0, 5):
                 col = (156, 39, 176)
             elif n % 2:
@@ -315,19 +294,14 @@ def draw_page_png(rows: List[Dict[str, Any]]) -> bytes:
             d.text((cx, cy), str(n), fill=(255, 255, 255), font=f_row, anchor="mm")
 
     X = [96, 212, 326, 468, 610]
-    HD = ["PERIOD", "PRED", "NUM", "ACTUAL", "STATUS"]
-    for i, h in enumerate(HD):
+    for i, h in enumerate(["PERIOD", "PRED", "NUM", "ACTUAL", "STATUS"]):
         d.text((X[i], HY), h, fill=(0, 121, 58), font=f_head, anchor="mm")
     d.rectangle([50, HY + 12, W - 50, HY + 15], fill=(0, 200, 83))
 
     STC = {
-        "WIN": (0, 168, 68),
-        "JACKPOT": (224, 160, 0),
-        "LOSS": (229, 57, 53),
-        "PENDING": (138, 168, 153),
-        "MISSED": (138, 168, 153),
+        "WIN": (0, 168, 68), "JACKPOT": (224, 160, 0), "LOSS": (229, 57, 53),
+        "PENDING": (138, 168, 153), "MISSED": (138, 168, 153),
     }
-
     if not rows:
         d.text((W / 2, R0 + 30), "NO SIGNALS YET", fill=(138, 168, 153), font=f_row, anchor="mm")
     else:
@@ -348,20 +322,13 @@ def draw_page_png(rows: List[Dict[str, Any]]) -> bytes:
                 ac = (0, 168, 68) if act >= 5 else (229, 57, 53)
                 d.text((X[3], cy), lab, fill=ac, font=f_row, anchor="mm")
             st = e.get("st", "PENDING")
-            label = {
-                "JACKPOT": "JACKPOT ★",
-                "WIN": "WIN ✓",
-                "LOSS": "LOSS ✕",
-                "PENDING": "···",
-            }.get(st, "—")
+            label = {"JACKPOT": "JACKPOT ★", "WIN": "WIN ✓", "LOSS": "LOSS ✕", "PENDING": "···"}.get(st, "—")
             d.text((X[4], cy), label, fill=STC.get(st, (138, 168, 153)), font=f_row, anchor="mm")
 
-    # totals
     w = sum(1 for e in plog if e.get("st") == "WIN")
     j = sum(1 for e in plog if e.get("st") == "JACKPOT")
     l = sum(1 for e in plog if e.get("st") == "LOSS")
-    fy = H - 118
-    bw, gap = 170, 18
+    fy, bw, gap = H - 118, 170, 18
     bx = (W - (bw * 3 + gap * 2)) / 2
     for i, (name, val, col) in enumerate(
         [("WIN", w, (0, 168, 68)), ("JACKPOT", j, (224, 160, 0)), ("LOSS", l, (229, 57, 53))]
@@ -374,9 +341,7 @@ def draw_page_png(rows: List[Dict[str, Any]]) -> bytes:
     d.text(
         (W / 2, H - 34),
         "AUTO POST  ·  " + datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
-        fill=(138, 168, 153),
-        font=f_small,
-        anchor="mm",
+        fill=(138, 168, 153), font=f_small, anchor="mm",
     )
 
     buf = io.BytesIO()
@@ -388,15 +353,13 @@ def send_page(en: Dict[str, Any]) -> None:
     w = sum(1 for e in plog if e.get("st") == "WIN")
     j = sum(1 for e in plog if e.get("st") == "JACKPOT")
     l = sum(1 for e in plog if e.get("st") == "LOSS")
-    cap = "\n".join(
-        [
-            BRAND_NAME,
-            f"PERIOD: {en.get('p')}",
-            f"SIGNAL: {en.get('sig')}",
-            f"NUMBERS: {' · '.join(str(x) for x in (en.get('nums') or []))}",
-            f"WIN {w} | JACKPOT {j} | LOSS {l}",
-        ]
-    )
+    cap = "\n".join([
+        BRAND_NAME,
+        f"PERIOD: {en.get('p')}",
+        f"SIGNAL: {en.get('sig')}",
+        f"NUMBERS: {' · '.join(str(x) for x in (en.get('nums') or []))}",
+        f"WIN {w} | JACKPOT {j} | LOSS {l}",
+    ])
     try:
         png = draw_page_png(plog)
         tg_send_photo(png, cap)
@@ -416,11 +379,53 @@ def send_page(en: Dict[str, Any]) -> None:
 
 
 # =============================================================================
-# Main loop
+# Commands /start /stop  (like HTML toggleAP)
+# =============================================================================
+
+def handle_commands() -> None:
+    global ap_on, tg_offset
+    updates = tg_get_updates(tg_offset)
+    for u in updates:
+        tg_offset = max(tg_offset, int(u.get("update_id", 0)) + 1)
+        msg = u.get("message") or {}
+        text = (msg.get("text") or "").strip()
+        if not text:
+            continue
+        chat = msg.get("chat") or {}
+        chat_id = str(chat.get("id", ""))
+        # accept commands from private chat or the configured channel/group
+        cmd = text.split()[0].split("@")[0].lower()
+
+        if cmd == "/start":
+            with state_lock:
+                ap_on = True
+            print("[CMD] /start → AUTO POST ON")
+            try:
+                tg_send_text(
+                    f"▶ AUTO POST STARTED\n{BRAND_NAME}\nWinGo 1M signals will post each new period.",
+                    chat_id=chat_id or TELEGRAM_CHAT_ID,
+                )
+            except Exception as e:
+                print(f"[CMD] reply error: {e}")
+
+        elif cmd == "/stop":
+            with state_lock:
+                ap_on = False
+            print("[CMD] /stop → AUTO POST OFF")
+            try:
+                tg_send_text(
+                    f"■ AUTO POST STOPPED\n{BRAND_NAME}\nPosting paused. Send /start to resume.",
+                    chat_id=chat_id or TELEGRAM_CHAT_ID,
+                )
+            except Exception as e:
+                print(f"[CMD] reply error: {e}")
+
+
+# =============================================================================
+# Sync loop (HTML sync + autoPostNew only when apOn)
 # =============================================================================
 
 def resolve_pending(list_data: List[Dict[str, Any]], cur_p: str) -> None:
-    changed = False
     for e in plog:
         if e.get("st") != "PENDING":
             continue
@@ -434,21 +439,18 @@ def resolve_pending(list_data: List[Dict[str, Any]], cur_p: str) -> None:
             try:
                 if int(cur_p) > int(str(e.get("p"))):
                     e["st"] = "MISSED"
-                    changed = True
             except Exception:
                 pass
             continue
         e["act"] = hit
         e["st"] = status(e, hit)
         after_size(side_of(hit) == e.get("sig"))
-        changed = True
         print(f"[RESULT] p={e['p']} pred={e['sig']} act={hit} → {e['st']}")
-    if changed:
-        # optional: re-post update as text
-        pass
 
 
 def auto_post_new(period: str, sig: str, nums: List[int], tag: str) -> None:
+    if not ap_on:
+        return
     if any(x.get("p") == period for x in plog):
         return
     en = {
@@ -463,7 +465,7 @@ def auto_post_new(period: str, sig: str, nums: List[int], tag: str) -> None:
         "tag": tag,
     }
     plog.insert(0, en)
-    del plog[200:]  # cap memory
+    del plog[200:]
     last_sigs.append(sig)
     if len(last_sigs) > 6:
         del last_sigs[0]
@@ -480,7 +482,6 @@ def sync_once() -> None:
 
     cur_p = str(list_data[0].get("issueNumber") or list_data[0].get("issue") or "")
     nums = [int(i.get("number") or 0) for i in list_data]
-
     resolve_pending(list_data, cur_p)
 
     if cur_p == last_period:
@@ -494,13 +495,18 @@ def sync_once() -> None:
 
     result = analyse(nums)
     sig = result["sig"]
-    # optional LAST mode flip from HTML afterSize logic is applied on resolve
     pair = pick_pair(sig, nums)
-    auto_post_new(next_p, sig, pair, result["tag"])
+
+    with state_lock:
+        posting = ap_on
+    if posting:
+        auto_post_new(next_p, sig, pair, result["tag"])
+    else:
+        print(f"[SYNC] new period {next_p} sig={sig} (posting OFF — send /start)")
 
 
 # =============================================================================
-# Flask health server (Render / uptime probes)
+# Flask health (Render)
 # =============================================================================
 
 app = Flask(__name__)
@@ -510,47 +516,60 @@ app = Flask(__name__)
 @app.route("/health")
 @app.route("/healthz")
 def health():
-    """Render health check — always 200 while process is alive."""
     return jsonify({
         "status": "ok",
         "service": "ARAFAT 5X 1M Telegram Bot",
         "brand": BRAND_NAME,
+        "auto_post": ap_on,
     }), 200
 
 
-def run_flask():
+def run_flask() -> None:
     port = int(os.environ.get("PORT", "10000"))
-    # 0.0.0.0 required on Render
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 
+# =============================================================================
+# Main
+# =============================================================================
 
 def main() -> None:
     print("=" * 50)
     print(BRAND_NAME)
-    print("WinGo 1M → Telegram auto-post + Flask health")
+    print("WinGo 1M + /start /stop + Flask health")
     print("=" * 50)
 
-    # Start Flask on a background thread (keeps Render healthy)
     flask_thread = threading.Thread(target=run_flask, name="flask-health", daemon=True)
     flask_thread.start()
-    print(f"[FLASK] health server on 0.0.0.0:{os.environ.get('PORT', '10000')}")
+    print(f"[FLASK] 0.0.0.0:{os.environ.get('PORT', '10000')}")
 
     if TELEGRAM_BOT_TOKEN.startswith("YOUR_") or str(TELEGRAM_CHAT_ID).startswith("YOUR_"):
-        print("ERROR: Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID at top of script.")
-        # Keep Flask alive even if token missing
+        print("ERROR: Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
         while True:
             time.sleep(3600)
         return
 
+    # drop pending updates so old /start does not fire
+    global tg_offset
     try:
-        tg_send_text(f"✅ BOT ONLINE — {BRAND_NAME}\nWinGo 1M auto-post started.")
-        print("[TG] startup message sent")
+        ups = tg_get_updates(-1)
+        if ups:
+            tg_offset = max(int(u.get("update_id", 0)) for u in ups) + 1
+    except Exception:
+        pass
+
+    try:
+        tg_send_text(
+            f"🤖 BOT ONLINE — {BRAND_NAME}\n"
+            f"Commands:\n/start — start auto post\n/stop — stop auto post"
+        )
+        print("[TG] online message sent")
     except Exception as e:
         print(f"[TG] startup warning: {e}")
 
     while True:
         try:
+            handle_commands()
             sync_once()
         except Exception as e:
             print(f"[LOOP] error: {e}")
