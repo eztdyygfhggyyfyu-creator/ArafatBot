@@ -148,15 +148,11 @@ def opp(s: str) -> str:
 
 
 def analyse(nums: List[int]) -> Dict[str, str]:
-    """nums[0] = সর্বশেষ রেজাল্ট।"""
+    global last_sigs
     h = [side_of(n) for n in nums]
     n = len(h)
     if n < 4:
         return {"sig": random.choice(["BIG", "SMALL"]), "tag": "WARM UP"}
-
-    # টানা ২ লসের পর: লাস্ট মার্কেট ফলো (একটা উইন হলে আবার MAIN)
-    if mode == "LAST":
-        return {"sig": h[0], "tag": "LAST MARKET"}
 
     st = 1
     for i in range(1, n):
@@ -197,34 +193,38 @@ def analyse(nums: List[int]) -> Dict[str, str]:
         score += 0.9 if h[0] == "BIG" else -0.9
 
     if abs(score) < 0.15:
-        sig = h[0]  # দুর্বল সিগন্যালে র‍্যান্ডম না, লাস্ট মার্কেট
+        sig = random.choice(["BIG", "SMALL"])
     else:
         sig = "BIG" if score > 0 else "SMALL"
 
-    if len(last_sigs) >= 2 and last_sigs[-1] == sig and last_sigs[-2] == sig and st < 2:
+    if len(last_sigs) >= 2 and last_sigs[-1] == sig and last_sigs[-2] == sig:
         sig = opp(sig)
+    if st >= 3 and sig != h[0]:
+        sig = h[0]
     return {"sig": sig, "tag": "AI ANALYSIS"}
 
 
 def pick_pair(sig: str, nums: List[int]) -> List[int]:
-    """সিগন্যালের সাইড থেকেই ২টা নাম্বার (BIG→5-9, SMALL→0-4)।"""
-    pool = [5, 6, 7, 8, 9] if sig == "BIG" else [0, 1, 2, 3, 4]
-    w = {k: random.random() * 0.001 for k in pool}
+    pool = [0, 1, 2, 3, 4] if sig == "BIG" else [5, 6, 7, 8, 9]
+    w = {n: random.random() * 0.001 for n in pool}
     wt = 1.0
     for i in range(min(20, len(nums))):
         if nums[i] in w:
             w[nums[i]] += wt
         wt *= 0.9
     ranked = sorted(pool, key=lambda x: w[x], reverse=True)
-    return sorted(ranked[:2])
+    a = ranked[0]
+    b = ranked[1] if len(ranked) > 1 else ranked[0]
+    return [a, b]
 
 
 def status(entry: Dict[str, Any], actual: int) -> str:
-    if side_of(actual) != entry.get("sig"):
-        return "LOSS"
-    if actual in (entry.get("nums") or []):
+    nums = entry.get("nums") or []
+    if actual in nums:
         return "JACKPOT"
-    return "WIN"
+    if side_of(actual) == entry.get("sig"):
+        return "WIN"
+    return "LOSS"
 
 
 def after_size(win: bool) -> None:
@@ -574,13 +574,22 @@ def counts():
 
 def send_page(en: Dict[str, Any]) -> None:
     w, j, l = counts()
-    cap = "\n".join([
+    last_line = ""
+    with state_lock:
+        done = [e for e in plog if e.get("st") in ("WIN", "JACKPOT", "LOSS")]
+    if done:
+        e0 = done[0]
+        mark = {"WIN": "WIN ✅", "JACKPOT": "JACKPOT ⭐", "LOSS": "LOSS ❌"}[e0["st"]]
+        last_line = (f"🔙 LAST: {str(e0['p'])[-4:]} {e0['sig']} → "
+                     f"{side_of(int(e0['act']))} ({e0['act']}) = {mark}")
+    cap = "\n".join([x for x in [
         BRAND_NAME,
+        last_line,
         f"🎯 PERIOD: {en.get('p')}",
         f"📊 SIGNAL: {en.get('sig')}",
         f"🔢 NUMBERS: {' · '.join(str(x) for x in (en.get('nums') or []))}",
         f"✅ WIN {w} | ⭐ JACKPOT {j} | ❌ LOSS {l}",
-    ])
+    ] if x])
     try:
         tg_send_photo(draw_page_png(plog), cap)
         en["sent"] = True
@@ -620,7 +629,7 @@ def resolve_pending(list_data: List[Dict[str, Any]], cur_p: str) -> None:
                 continue
             e["act"] = hit
             e["st"] = status(e, hit)
-            after_size(side_of(hit) == e.get("sig"))
+            after_size(e["st"] != "LOSS")
             changed = True
             print(f"[RESULT] p={e['p']} pred={e['sig']} act={hit} → {e['st']} mode={mode}")
     if changed:
