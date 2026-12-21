@@ -393,9 +393,38 @@ def send_page(en: Dict[str, Any]) -> None:
 # Commands /start /stop  (like HTML toggleAP)
 # =============================================================================
 
+
+def force_post_now() -> None:
+    """Post one signal immediately for the current next period (used by /start)."""
+    global last_period
+    list_data = fetch_history()
+    if not list_data:
+        print("[FORCE] offline — cannot post yet")
+        try:
+            tg_send_text(f"⚠ {BRAND_NAME}\nAPI offline right now. Will post when data is available.")
+        except Exception:
+            pass
+        return
+    cur_p = str(list_data[0].get("issueNumber") or list_data[0].get("issue") or "")
+    nums = [int(i.get("number") or 0) for i in list_data]
+    resolve_pending(list_data, cur_p)
+    try:
+        next_p = str(int(cur_p) + 1)
+    except Exception:
+        next_p = cur_p + "+1"
+    result = analyse(nums)
+    sig = result["sig"]
+    pair = pick_pair(sig, nums)
+    # allow post even if same period already in log from earlier OFF state
+    plog[:] = [e for e in plog if e.get("p") != next_p]
+    last_period = cur_p
+    print(f"[FORCE] posting period={next_p} sig={sig}")
+    auto_post_new(next_p, sig, pair, result["tag"] + " (START)")
+
+
 def handle_commands() -> None:
     """Process /start and /stop from private chat, group, or channel."""
-    global ap_on, tg_offset
+    global ap_on, tg_offset, last_period
     updates = tg_get_updates(tg_offset)
     for u in updates:
         tg_offset = max(tg_offset, int(u.get("update_id", 0)) + 1)
@@ -412,11 +441,12 @@ def handle_commands() -> None:
         if cmd == "/start":
             with state_lock:
                 ap_on = True
+                # so next/forced sync posts for CURRENT period (not wait full 1 min)
+                last_period = ""
             print("[CMD] /start → AUTO POST ON")
-            # reply to sender chat; also confirm on main channel
             notice = (
                 f"▶ AUTO POST STARTED\n{BRAND_NAME}\n"
-                f"WinGo 1M — each new period will post signal + history image."
+                f"WinGo 1M — posting now and every new period."
             )
             for cid in {chat_id, str(TELEGRAM_CHAT_ID)}:
                 if not cid:
@@ -425,8 +455,11 @@ def handle_commands() -> None:
                     tg_send_text(notice, chat_id=cid)
                 except Exception as e:
                     print(f"[CMD] /start reply fail chat={cid}: {e}")
-            # force next sync to treat period as fresh if needed
-            # (does not post until a NEW period arrives — same as HTML)
+            # immediate signal for current next period
+            try:
+                force_post_now()
+            except Exception as e:
+                print(f"[CMD] force_post_now error: {e}")
 
         elif cmd == "/stop":
             with state_lock:
@@ -509,6 +542,7 @@ def sync_once() -> None:
     resolve_pending(list_data, cur_p)
 
     if cur_p == last_period:
+        print(f"[SYNC] same period {cur_p} ap_on={ap_on}")
         return
     last_period = cur_p
 
@@ -524,6 +558,7 @@ def sync_once() -> None:
     with state_lock:
         posting = ap_on
     if posting:
+        print(f"[SYNC] NEW period {cur_p} → post next {next_p} sig={sig}")
         auto_post_new(next_p, sig, pair, result["tag"])
     else:
         print(f"[SYNC] new period {next_p} sig={sig} (posting OFF — send /start)")
