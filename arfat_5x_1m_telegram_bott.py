@@ -77,6 +77,7 @@ plog: List[Dict[str, Any]] = []
 tg_offset = 0
 state_lock = threading.RLock()
 http = requests.Session()
+data_live = True
 
 # =============================================================================
 # State save / load  (রিস্টার্ট হলেও ON/OFF মনে রাখবে)
@@ -556,6 +557,8 @@ def draw_page_png(rows: List[Dict[str, Any]]) -> bytes:
         d.text((x + bw / 2, fy + 28), str(val), fill=col, font=f_cnt, anchor="mm")
         d.text((x + bw / 2, fy + 56), name, fill=(92, 138, 114), font=f_small, anchor="mm")
 
+    if not data_live:
+        d.text((W / 2, H - 52), "RESULT API OFFLINE - server cannot reach WinGo", fill=(229, 57, 53), font=f_small, anchor="mm")
     d.text((W / 2, H - 36), "AUTO POST  ·  " + datetime.now(TZ).strftime("%d/%m/%Y %I:%M:%S %p"),
            fill=(138, 168, 153), font=f_small, anchor="mm")
 
@@ -572,28 +575,46 @@ def counts():
     return w, j, l
 
 
-def send_page(en: Dict[str, Any]) -> None:
+RES_MARK = {"WIN": "WIN ✅", "JACKPOT": "JACKPOT ⭐", "LOSS": "LOSS ❌"}
+
+
+def make_caption(en: Dict[str, Any]) -> str:
     w, j, l = counts()
-    last_line = ""
-    with state_lock:
-        done = [e for e in plog if e.get("st") in ("WIN", "JACKPOT", "LOSS")]
-    if done:
-        e0 = done[0]
-        mark = {"WIN": "WIN ✅", "JACKPOT": "JACKPOT ⭐", "LOSS": "LOSS ❌"}[e0["st"]]
-        last_line = (f"🔙 LAST: {str(e0['p'])[-4:]} {e0['sig']} → "
-                     f"{side_of(int(e0['act']))} ({e0['act']}) = {mark}")
-    cap = "\n".join([x for x in [
+    res_line = ""
+    if en.get("st") in RES_MARK:
+        res_line = f"🏁 RESULT: {side_of(int(en['act']))} ({en['act']}) = {RES_MARK[en['st']]}"
+    else:
+        with state_lock:
+            done = [e for e in plog if e.get("st") in RES_MARK and e is not en]
+        if done:
+            e0 = done[0]
+            res_line = (f"🔙 LAST: {str(e0['p'])[-4:]} {e0['sig']} → "
+                        f"{side_of(int(e0['act']))} ({e0['act']}) = {RES_MARK[e0['st']]}")
+    return "\n".join([x for x in [
         BRAND_NAME,
-        last_line,
         f"🎯 PERIOD: {en.get('p')}",
         f"📊 SIGNAL: {en.get('sig')}",
         f"🔢 NUMBERS: {' · '.join(str(x) for x in (en.get('nums') or []))}",
+        res_line,
         f"✅ WIN {w} | ⭐ JACKPOT {j} | ❌ LOSS {l}",
     ] if x])
+
+
+def rows_from(en: Dict[str, Any]) -> List[Dict[str, Any]]:
+    with state_lock:
+        for i, e in enumerate(plog):
+            if e is en or e.get("p") == en.get("p"):
+                return plog[i:]
+    return plog
+
+
+def send_page(en: Dict[str, Any]) -> None:
+    cap = make_caption(en)
     try:
-        tg_send_photo(draw_page_png(plog), cap)
+        j = tg_send_photo(draw_page_png(rows_from(en)), cap)
         en["sent"] = True
-        print(f"[TG] photo OK period={en.get('p')} {en.get('sig')}")
+        en["mid"] = (j.get("result") or {}).get("message_id")
+        print(f"[TG] photo OK period={en.get('p')} {en.get('sig')} mid={en.get('mid')}")
     except Exception as e:
         print(f"[TG] photo fail ({e}) → text")
         try:
@@ -602,6 +623,19 @@ def send_page(en: Dict[str, Any]) -> None:
         except Exception as e2:
             en["sent"] = False
             print(f"[TG] FAIL {e2}")
+
+
+def update_result_post(en: Dict[str, Any]) -> None:
+    """রেজাল্ট আসলেই সেই পোস্টের ছবি বদলে WIN / LOSS / JACKPOT বসিয়ে দেয়।"""
+    mid = en.get("mid")
+    if not mid:
+        return
+    png = draw_page_png(rows_from(en))
+    media = {"type": "photo", "media": "attach://photo", "caption": make_caption(en)[:1024]}
+    j = tg_api("editMessageMedia",
+               data={"chat_id": TELEGRAM_CHAT_ID, "message_id": mid, "media": json.dumps(media, ensure_ascii=False)},
+               files={"photo": ("result.png", png, "image/png")}, timeout=30, retries=2)
+    print(f"[TG] result edit p={en.get('p')} → {'OK' if j.get('ok') else j.get('description')}")
 
 
 # =============================================================================
@@ -613,6 +647,7 @@ def resolve_pending(list_data: List[Dict[str, Any]], cur_p: str) -> None:
         return  # ভুয়া ডাটা দিয়ে WIN/LOSS বসাবে না
     by_issue = {str(r["issueNumber"]): int(r["number"]) for r in list_data}
     changed = False
+    resolved = []
     with state_lock:
         for e in plog:
             if e.get("st") != "PENDING":
@@ -631,7 +666,13 @@ def resolve_pending(list_data: List[Dict[str, Any]], cur_p: str) -> None:
             e["st"] = status(e, hit)
             after_size(e["st"] != "LOSS")
             changed = True
+            resolved.append(e)
             print(f"[RESULT] p={e['p']} pred={e['sig']} act={hit} → {e['st']} mode={mode}")
+    for e in resolved:
+        try:
+            update_result_post(e)
+        except Exception as ex:
+            print(f"[TG] result edit error: {ex}")
     if changed:
         save_state()
 
@@ -654,7 +695,6 @@ def auto_post_new(period: str, sig: str, nums: List[int], tag: str) -> None:
 
 
 last_good: List[Dict[str, Any]] = []   # সর্বশেষ আসল ডাটা
-data_live = False
 
 
 def clock_running_period(now: Optional[float] = None) -> str:
