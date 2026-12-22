@@ -21,6 +21,7 @@ First-time setup
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -41,6 +42,9 @@ from flask import Flask, jsonify
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or "9224776341:AAElJCtXlu8wR7lNZE0yCRPC6-fL4aLlJzU"
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID") or "-1003976859499"
+
+# secret for the browser relay (wingo_relay.html). Set RELAY_KEY on the server, or use the generated one (/relay shows it)
+RELAY_KEY = os.environ.get("RELAY_KEY") or hashlib.sha256(TELEGRAM_BOT_TOKEN.encode()).hexdigest()[:10]
 
 # optional: Telegram user ids allowed to press START/STOP (comma separated). Empty = first /start in private chat.
 OWNER_IDS_ENV = os.environ.get("OWNER_IDS", "")
@@ -296,35 +300,59 @@ API_HEADERS = {
 
 def _extract_list(data: Any) -> Optional[List[Dict[str, Any]]]:
     if isinstance(data, dict):
-        lst = (data.get("data") or {}).get("list") if isinstance(data.get("data"), dict) else None
+        inner = data.get("data")
+        lst = inner.get("list") if isinstance(inner, dict) else None
         lst = lst or data.get("list")
         if isinstance(lst, list) and lst:
             return lst
     return None
 
 
-def fetch_history() -> Optional[List[Dict[str, Any]]]:
-    url = f"{WINGO_1M_API}?ts={int(time.time() * 1000)}"
-    candidates = [
-        ("direct", url),
-        ("corsproxy", "https://corsproxy.io/?url=" + requests.utils.quote(url, safe="")),
-        ("allorigins", "https://api.allorigins.win/raw?url=" + requests.utils.quote(url, safe="")),
-    ]
-    last_err = ""
-    for name, u in candidates:
+API_URL = os.environ.get("WINGO_API_URL") or WINGO_1M_API
+PLAIN_HEADERS = {"User-Agent": UA, "Accept": "*/*"}
+RUNTIME.update({"direct_streak": 0, "relay": None, "source": "-"})
+
+
+def fetch_direct() -> Any:
+    """Ask the WinGo server directly. Returns (list|None, error text with EVERY failure)."""
+    url = f"{API_URL}?ts={int(time.time() * 1000)}"
+    errs = []
+    for label, hdr in (("browser-headers", API_HEADERS), ("plain", PLAIN_HEADERS)):
         try:
-            r = requests.get(u, timeout=HTTP_TIMEOUT, headers=API_HEADERS)
+            r = requests.get(url, timeout=8, headers=hdr)
             if not r.ok:
-                last_err = f"{name}: HTTP {r.status_code}"
+                errs.append(f"{label}: HTTP {r.status_code}")
                 continue
             lst = _extract_list(r.json())
             if lst:
-                RUNTIME["last_api_error"] = ""
-                return lst
-            last_err = f"{name}: empty list"
+                return lst, ""
+            errs.append(f"{label}: empty/unknown JSON")
         except Exception as e:
-            last_err = f"{name}: {type(e).__name__}"
-    RUNTIME["last_api_error"] = last_err
+            errs.append(f"{label}: {type(e).__name__}")
+    return None, "; ".join(errs)
+
+
+def relay_fresh(max_age: int = 150) -> bool:
+    rl = RUNTIME.get("relay")
+    return bool(rl) and time.time() - rl["t"] <= max_age
+
+
+def fetch_history() -> Optional[List[Dict[str, Any]]]:
+    # when the server is blocked and the browser relay is alive, do not waste 16 s on every cycle
+    skip_direct = RUNTIME["direct_streak"] >= 3 and relay_fresh() and RUNTIME["direct_streak"] % 10 != 0
+    err = "skipped (blocked, using relay)"
+    if not skip_direct:
+        lst, err = fetch_direct()
+        if lst:
+            RUNTIME.update({"direct_streak": 0, "source": "direct", "last_api_error": ""})
+            return lst
+    RUNTIME["direct_streak"] += 1
+    if relay_fresh():
+        RUNTIME["source"] = "relay"
+        RUNTIME["last_api_error"] = ""
+        return RUNTIME["relay"]["list"]
+    RUNTIME["source"] = "-"
+    RUNTIME["last_api_error"] = f"direct -> {err} | relay -> " + ("stale" if RUNTIME.get("relay") else "never connected")
     return None
 
 
@@ -775,8 +803,10 @@ def sync_once() -> bool:
         log(f"[SYNC] no data ({RUNTIME['last_api_error']})  fails={RUNTIME['fetch_fail']}")
         if RUNTIME["fetch_fail"] >= 6 and not RUNTIME["alerted"]:
             RUNTIME["alerted"] = True
-            notify_owners("⚠️ WinGo 1M data source is not reachable from the server.\n"
-                          f"Last error: {RUNTIME['last_api_error']}\nThe bot keeps retrying.")
+            notify_owners("⚠️ WinGo 1M data is not reaching the bot.\n"
+                          f"{RUNTIME['last_api_error']}\n\n"
+                          "Send /diag to see exactly what the server gets.\n"
+                          "If the server IP is blocked, run the browser relay: send /relay for the steps.")
         return False
     if RUNTIME["alerted"]:
         notify_owners("✅ WinGo 1M data source is back.")
@@ -855,6 +885,41 @@ def set_autopost(on: bool) -> None:
             threading.Thread(target=post_current, daemon=True).start()
 
 
+def diag_text() -> str:
+    lines = ["🔎 DIAGNOSIS"]
+    try:
+        lines.append("server IP: " + requests.get("https://api.ipify.org", timeout=6).text.strip())
+    except Exception as e:
+        lines.append(f"server IP: unknown ({type(e).__name__})")
+    url = f"{API_URL}?ts={int(time.time() * 1000)}"
+    t0 = time.time()
+    try:
+        r = requests.get(url, timeout=10, headers=API_HEADERS)
+        ms = int((time.time() - t0) * 1000)
+        lst = None
+        try:
+            lst = _extract_list(r.json())
+        except Exception:
+            pass
+        lines.append(f"WinGo API: HTTP {r.status_code} in {ms} ms, {'list OK (' + str(len(lst)) + ' rows)' if lst else 'NO LIST'}")
+        if not lst:
+            lines.append("body: " + r.text[:140].replace("\n", " "))
+    except Exception as e:
+        lines.append(f"WinGo API: {type(e).__name__} after {int((time.time() - t0) * 1000)} ms  (server cannot reach it)")
+    rl = RUNTIME.get("relay")
+    lines.append("browser relay: " + (f"alive, {int(time.time() - rl['t'])}s ago" if rl else "never connected"))
+    lines.append(f"data source in use: {RUNTIME['source']}")
+    return "\n".join(lines)
+
+
+def relay_text() -> str:
+    base = os.environ.get("RENDER_EXTERNAL_URL") or "https://<your-bot>.onrender.com"
+    return ("🌐 BROWSER RELAY\nUse this when the server IP is blocked by the WinGo site.\n\n"
+            "1) Open wingo_relay.html on a phone/PC that can open WinGo.\n"
+            f"2) Bot URL: {base}\n3) Key: {RELAY_KEY}\n4) Press START and keep the page open.\n\n"
+            "The page reads the data in the browser and hands it to the bot.")
+
+
 def panel_text(prefix: str) -> str:
     return f"{prefix}\n{BRAND_NAME}\n\n{status_text()}"
 
@@ -864,7 +929,7 @@ def handle_text_command(text: str, chat_id: str, uid: Optional[int], chat_type: 
     low = t.lower()
     cmd = low.split()[0].split("@")[0] if low.startswith("/") else low
     table = {"/start": "on", "▶ start": "on", "/stop": "off", "■ stop": "off", "/status": "status", "📊 status": "status",
-             "/history": "hist", "🧾 history": "hist", "/help": "help"}
+             "/history": "hist", "🧾 history": "hist", "/help": "help", "/diag": "diag", "/relay": "relay"}
     action = table.get(cmd) or table.get(low)
     if not action:
         return
@@ -897,9 +962,13 @@ def handle_text_command(text: str, chat_id: str, uid: Optional[int], chat_type: 
         send_text(panel_text("📊 STATUS"), chat_id=chat_id, markup=markup)
     elif action == "hist":
         post_history_page(chat_id)
+    elif action == "diag":
+        send_text(diag_text(), chat_id=chat_id, markup=markup)
+    elif action == "relay":
+        send_text(relay_text(), chat_id=chat_id, markup=markup)
     elif action == "help":
-        send_text("/start  start auto post\n/stop  stop auto post\n/status  show status\n/history  history page\n\n"
-                  "Or use the buttons.", chat_id=chat_id, markup=markup)
+        send_text("/start  start auto post\n/stop  stop auto post\n/status  show status\n/history  history page\n"
+                  "/diag  test the data source\n/relay  browser relay info\n\nOr use the buttons.", chat_id=chat_id, markup=markup)
 
 
 def handle_callback(cq: Dict[str, Any]) -> None:
@@ -981,7 +1050,35 @@ def health():
         return jsonify({"status": "ok", "brand": BRAND_NAME, "auto_post": S["ap_on"], "mode": S["mode"],
                         "last_period": S["last_period"], "posts_sent": t["sent"], "posts_failed": t["fail"],
                         "uptime_sec": int(time.time() - RUNTIME["started"]),
-                        "data_fetch_fails": RUNTIME["fetch_fail"], "last_api_error": RUNTIME["last_api_error"]}), 200
+                        "data_fetch_fails": RUNTIME["fetch_fail"], "data_source": RUNTIME["source"], "last_api_error": RUNTIME["last_api_error"]}), 200
+
+
+def _cors(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Headers"] = "*"
+    resp.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+    return resp
+
+
+@app.route("/relay", methods=["POST", "OPTIONS"])
+def relay():
+    from flask import request, make_response
+    if request.method == "OPTIONS":
+        return _cors(make_response("", 204))
+    try:
+        body = json.loads(request.get_data(as_text=True) or "{}")
+    except Exception:
+        return _cors(make_response(jsonify({"ok": False, "error": "bad json"}), 400))
+    if body.get("key") != RELAY_KEY:
+        return _cors(make_response(jsonify({"ok": False, "error": "wrong key"}), 403))
+    lst = body.get("list")
+    if not isinstance(lst, list) or len(lst) < 5 or not all(isinstance(x, dict) and "issueNumber" in x and "number" in x for x in lst):
+        return _cors(make_response(jsonify({"ok": False, "error": "bad list"}), 400))
+    first = RUNTIME.get("relay") is None
+    RUNTIME["relay"] = {"t": time.time(), "list": lst}
+    if first:
+        log("[RELAY] browser relay connected")
+    return _cors(jsonify({"ok": True, "rows": len(lst), "latest": lst[0].get("issueNumber")}))
 
 
 def run_flask() -> None:
@@ -1043,6 +1140,7 @@ def main() -> None:
     threading.Thread(target=run_flask, name="flask", daemon=True).start()
     log(f"[FLASK] port {os.environ.get('PORT', '10000')}")
 
+    log(f"[RELAY] key={RELAY_KEY}  endpoint=<this server>/relay")
     self_check()
     if ANNOUNCE_ON_BOOT:
         try:
