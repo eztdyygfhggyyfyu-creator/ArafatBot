@@ -17,6 +17,7 @@ Run:
 from __future__ import annotations
 
 import io
+import re
 import os
 import random
 import threading
@@ -57,12 +58,13 @@ loss_run = 0
 last_period = ""
 plog: List[Dict[str, Any]] = []
 tg_offset = 0
+post_count = 0
 state_lock = threading.Lock()
 
 
 def load_state() -> None:
     """Restore ap_on so Render restart does NOT turn posting off."""
-    global ap_on, last_period, tg_offset
+    global ap_on, last_period, tg_offset, post_count
     try:
         if not os.path.isfile(STATE_FILE):
             return
@@ -72,7 +74,8 @@ def load_state() -> None:
         ap_on = bool(data.get("ap_on", False))
         last_period = str(data.get("last_period") or "")
         tg_offset = int(data.get("tg_offset") or 0)
-        print(f"[STATE] loaded ap_on={ap_on} last_period={last_period}")
+        post_count = int(data.get("post_count") or 0)
+        print(f"[STATE] loaded ap_on={ap_on} posts={post_count} last_period={last_period}")
     except Exception as e:
         print(f"[STATE] load skip: {e}")
 
@@ -86,6 +89,7 @@ def save_state() -> None:
             "last_period": last_period,
             "tg_offset": tg_offset,
             "saved_at": int(time.time()),
+            "post_count": post_count,
         }
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f)
@@ -465,6 +469,7 @@ def draw_page_png(rows: List[Dict[str, Any]]) -> bytes:
 
 
 def send_page(en: Dict[str, Any]) -> None:
+    global post_count
     w = sum(1 for e in plog if e.get("st") == "WIN")
     j = sum(1 for e in plog if e.get("st") == "JACKPOT")
     l = sum(1 for e in plog if e.get("st") == "LOSS")
@@ -474,23 +479,47 @@ def send_page(en: Dict[str, Any]) -> None:
         f"SIGNAL: {en.get('sig')}",
         f"NUMBERS: {' · '.join(str(x) for x in (en.get('nums') or []))}",
         f"WIN {w} | JACKPOT {j} | LOSS {l}",
+        f"POST #{post_count + 1}  ·  24/7 ON",
     ])
-    try:
-        png = draw_page_png(plog)
-        tg_send_photo(png, cap)
-        en["sent"] = True
-        en["err"] = ""
-        print(f"[TG] photo OK period={en.get('p')} {en.get('sig')}")
-    except Exception as e:
+
+    def _try_send() -> None:
+        global post_count
+        last_err = None
+        for attempt in range(1, 6):
+            try:
+                png = draw_page_png(plog)
+                tg_send_photo(png, cap)
+                en["sent"] = True
+                en["err"] = ""
+                post_count += 1
+                print(f"[TG] photo OK #{post_count} period={en.get('p')} {en.get('sig')}")
+                return
+            except Exception as e:
+                last_err = e
+                msg = str(e).lower()
+                # Telegram flood: wait and retry — NEVER turn ap_on off
+                wait = 5 * attempt
+                if "flood" in msg or "retry after" in msg or "too many" in msg:
+                    m = re.search(r"(\d+)", str(e))
+                    wait = int(m.group(1)) + 2 if m else wait
+                    print(f"[TG] flood wait {wait}s (attempt {attempt})")
+                    time.sleep(wait)
+                    continue
+                print(f"[TG] photo fail attempt {attempt}: {e}")
+                time.sleep(2)
+        # text fallback
         try:
             tg_send_text(cap)
             en["sent"] = True
-            en["err"] = f"photo failed, text ok: {e}"
-            print(f"[TG] text fallback OK period={en.get('p')}")
+            en["err"] = f"photo failed, text ok: {last_err}"
+            post_count += 1
+            print(f"[TG] text OK #{post_count} period={en.get('p')}")
         except Exception as e2:
             en["sent"] = False
             en["err"] = str(e2)[:120]
-            print(f"[TG] FAIL {e2}")
+            print(f"[TG] FAIL (ap_on stays ON): {e2}")
+
+    _try_send()
 
 
 # =============================================================================
@@ -628,7 +657,7 @@ def auto_post_new(period: str, sig: str, nums: List[int], tag: str) -> None:
         "tag": tag,
     }
     plog.insert(0, en)
-    del plog[200:]
+    del plog[100:]  # memory only — posting unlimited
     last_sigs.append(sig)
     if len(last_sigs) > 6:
         del last_sigs[0]
@@ -755,14 +784,35 @@ def main() -> None:
     except Exception as e:
         print(f"[TG] startup warning (check token, chat id, bot is admin in channel): {e}")
 
+    print("[LOOP] 24/7 mode — posts until explicit /stop only")
+    cycle = 0
     while True:
+        cycle += 1
         try:
             handle_commands()
+            # safety: disk says ON → keep memory ON (never silent off)
+            try:
+                if os.path.isfile(STATE_FILE):
+                    import json
+                    with open(STATE_FILE, "r", encoding="utf-8") as f:
+                        st = json.load(f)
+                    if st.get("ap_on") and not ap_on:
+                        print("[STATE] repaired ap_on False→True from disk")
+                        with state_lock:
+                            globals()["ap_on"] = True
+            except Exception:
+                pass
+
             sync_once()
-            # keep state durable (Render free tier may restart)
             save_state()
+            if cycle % 5 == 0:
+                print(f"[LOOP] cycle={cycle} ap_on={ap_on} posts={post_count} period={last_period}")
         except Exception as e:
-            print(f"[LOOP] error: {e}")
+            print(f"[LOOP] error (continuing, ap_on={ap_on}): {e}")
+            try:
+                save_state()
+            except Exception:
+                pass
         time.sleep(POLL_INTERVAL_SEC)
 
 
